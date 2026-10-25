@@ -28,7 +28,7 @@ class DIV2KDataset(Dataset):
         self.hr_paths = []
         self.lr_paths = []
 
-        # FIX 1: Corrected string split typo (.spli -> .split)
+
         lr_dict = {os.path.basename(p).split("x")[0].split(".")[0]: p for p in lr_files}
 
         for hr_p in hr_files:
@@ -72,7 +72,7 @@ class DIV2KDataset(Dataset):
             hr_crop = TF.rotate(hr_crop, angle)
             lr_crop = TF.rotate(lr_crop, angle)
 
-        # FIX 2: Convert to Tensor AFTER applying augmentations
+
         hr_tensor = TF.to_tensor(hr_crop)
         lr_tensor = TF.to_tensor(lr_crop)
 
@@ -91,7 +91,7 @@ class DIV2KDataset(Dataset):
 
         return self._sync_transform(hr_img, lr_img)
 
-    # Removed 'self' parameter from staticmethod
+
     @staticmethod
     def visualization_norm(hr_img: torch.Tensor, lr_img: torch.Tensor):
         hr_vis = (hr_img + 1.0) / 2.0
