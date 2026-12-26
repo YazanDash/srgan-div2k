@@ -1,71 +1,150 @@
 import argparse
-import time
 import os
+import time
+
 import torch
-from PIL import Image
-from torchvision.transforms import ToTensor, ToPILImage
+from PIL import Image, ImageDraw
+from torchvision.transforms import ToPILImage, ToTensor
 
-from model import Generator
-
-parser = argparse.ArgumentParser(description='Test Single Image with Auto-Downsampling')
-parser.add_argument('--upscale_factor', default=4, type=int, help='super resolution upscale factor')
-parser.add_argument('--test_mode', default='GPU', type=str, choices=['GPU', 'CPU'], help='using GPU or CPU')
-parser.add_argument('--image_name', type=str, required=True, help='high-resolution test image path')
-parser.add_argument('--model_name', default='netG_epoch_4_100.pth', type=str, help='generator model epoch name')
-parser.add_argument('--num_res_blocks', default=5, type=int, help='must match training')
-opt = parser.parse_args()
-
-UPSCALE_FACTOR = opt.upscale_factor
-TEST_MODE = True if opt.test_mode == 'GPU' else False
-IMAGE_NAME = opt.image_name
-MODEL_NAME = opt.model_name
+from eval import forward_x8_ensemble
+from model import build_generator_from_checkpoint
 
 
-model = Generator(UPSCALE_FACTOR, num_res_blocks=opt.num_res_blocks).eval()
-if TEST_MODE:
-    model.cuda()
-    model.load_state_dict(torch.load('checkpoints/' + MODEL_NAME))
-else:
-    model.load_state_dict(torch.load('checkpoints/' + MODEL_NAME, map_location=lambda storage, loc: storage))
+def parse_args():
+    parser = argparse.ArgumentParser(description="Test Single Image with Super-Resolution Generator")
+    parser.add_argument("--upscale_factor", default=4, type=int, help="super-resolution upscale factor")
+    parser.add_argument("--test_mode", default="GPU", type=str, choices=["GPU", "CPU"], help="use GPU or CPU")
+    parser.add_argument("--image_name", type=str, required=True, help="input image path")
+    parser.add_argument(
+        "--checkpoint",
+        "--model_name",
+        dest="checkpoint",
+        default="weights/netG_phase1.pth",
+        type=str,
+        help="path to generator checkpoint (.pth)",
+    )
+    parser.add_argument(
+        "--num_res_blocks",
+        default=None,
+        type=int,
+        help="residual blocks (optional; auto-detected from checkpoint)",
+    )
+    parser.add_argument(
+        "--output_dir",
+        default=None,
+        type=str,
+        help="output folder (defaults to out_srf_<upscale_factor>)",
+    )
+    parser.add_argument(
+        "--no_downsample",
+        action="store_true",
+        help="treat input image as already low-resolution and upscale it directly by upscale_factor",
+    )
+    parser.add_argument(
+        "--pre_downscale",
+        default=1,
+        type=int,
+        help="optional pre-downscale factor before --no_downsample upscaling (useful for pre-stretched blurry images)",
+    )
+    parser.add_argument(
+        "--self_ensemble",
+        action="store_true",
+        help="use x8 geometric self-ensemble (test-time augmentation)",
+    )
+    return parser.parse_args()
 
-hr_image = Image.open(IMAGE_NAME).convert("RGB")
-w, h = hr_image.size
+
+def main():
+    opt = parse_args()
+    s = opt.upscale_factor
+    use_cuda = (opt.test_mode == "GPU") and torch.cuda.is_available()
+    device = torch.device("cuda" if use_cuda else "cpu")
+
+    model = build_generator_from_checkpoint(
+        checkpoint_path=opt.checkpoint,
+        scale_factor=s,
+        num_res_blocks=opt.num_res_blocks,
+        device=device,
+    )
+    model.eval()
+
+    if device.type == "cuda":
+        with torch.no_grad():
+            _ = model(torch.zeros(1, 3, 64, 64, device=device))
+            torch.cuda.synchronize()
+
+    img = Image.open(opt.image_name).convert("RGB")
+    w, h = img.size
+
+    output_dir = opt.output_dir or f"out_srf_{s}"
+    os.makedirs(output_dir, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(opt.image_name))[0]
+
+    hr_image = None
+    if opt.no_downsample:
+        if opt.pre_downscale > 1:
+            p = opt.pre_downscale
+            lr_image = img.resize((max(1, w // p), max(1, h // p)), Image.BICUBIC)
+        else:
+            lr_image = img
+        lw, lh = lr_image.size
+        target_w, target_h = lw * s, lh * s
+    else:
+        # Modulo crop rather than distorting aspect ratio with a resize
+        w, h = w - (w % s), h - (h % s)
+        hr_image = img.crop((0, 0, w, h))
+        lr_image = hr_image.resize((w // s, h // s), Image.BICUBIC)
+        target_w, target_h = w, h
+
+    bicubic_image = lr_image.resize((target_w, target_h), Image.BICUBIC)
+    bicubic_path = os.path.join(output_dir, f"bicubic_{stem}.png")
+    lr_path = os.path.join(output_dir, f"lr_{stem}.png")
+    bicubic_image.save(bicubic_path)
+    lr_image.save(lr_path)
+
+    # Preprocess LR image tensor to [-1, 1]
+    image_tensor = (ToTensor()(lr_image).unsqueeze(0) * 2.0 - 1.0).to(device)
+
+    with torch.no_grad():
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        start = time.perf_counter()
+        out = forward_x8_ensemble(model, image_tensor) if opt.self_ensemble else model(image_tensor)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        elapsed = time.perf_counter() - start
+
+    print(f"Inference time: {elapsed:.4f}s on {device}")
+
+    # Denormalize output from [-1, 1] -> [0, 1] and save lossless PNG
+    out = torch.clamp((out + 1.0) / 2.0, 0.0, 1.0)
+    out_img = ToPILImage()(out[0].cpu())
+    output_filename = os.path.join(output_dir, f"sr_{stem}.png")
+    out_img.save(output_filename)
+
+    # Save labeled visual comparison panel
+    panels = [
+        ("LR (Nearest)", lr_image.resize((target_w, target_h), Image.NEAREST)),
+        ("Bicubic", bicubic_image),
+        ("SR (Ours)", out_img),
+    ]
+    if hr_image is not None:
+        panels.append(("Original Image", hr_image))
+
+    header_h = 28
+    compare = Image.new("RGB", (target_w * len(panels), target_h + header_h), color=(24, 24, 28))
+    draw = ImageDraw.Draw(compare)
+    for i, (label, panel_img) in enumerate(panels):
+        x0 = i * target_w
+        compare.paste(panel_img, (x0, header_h))
+        draw.text((x0 + 10, 7), label, fill=(240, 240, 240))
+    compare_path = os.path.join(output_dir, f"compare_{stem}.png")
+    compare.save(compare_path)
+
+    print(f"Saved SR result to {output_filename}")
+    print(f"Saved Bicubic baseline to {bicubic_path}")
+    print(f"Saved comparison panel to {compare_path}")
 
 
-lr_w, lr_h = w // UPSCALE_FACTOR, h // UPSCALE_FACTOR
-hr_image = hr_image.resize((lr_w * UPSCALE_FACTOR, lr_h * UPSCALE_FACTOR), Image.BICUBIC)
-w, h = hr_image.size
-
-lr_image = hr_image.resize((w // UPSCALE_FACTOR, h // UPSCALE_FACTOR), Image.BICUBIC)
-
-# Save bicubic baseline for comparison
-output_dir = f"out_srf_{UPSCALE_FACTOR}"
-os.makedirs(output_dir, exist_ok=True)
-base_image_name = os.path.basename(IMAGE_NAME)
-lr_image.resize((w, h), Image.BICUBIC).save(os.path.join(output_dir, f"bicubic_{base_image_name}"))
-lr_image.save(os.path.join(output_dir, f"lr_{base_image_name}"))
-# 3. Preprocess LR image tensor
-image_tensor = ToTensor()(lr_image).unsqueeze(0)
-image_tensor = image_tensor * 2.0 - 1.0  # Normalize to [-1, 1]
-
-if TEST_MODE:
-    image_tensor = image_tensor.cuda()
-
-
-with torch.no_grad():
-    start = time.perf_counter()
-    out = model(image_tensor)
-    elapsed = time.perf_counter() - start
-
-print(f'Inference time: {elapsed:.4f}s')
-
-# 5. Denormalize output from [-1, 1] -> [0, 1]
-out = (out + 1.0) / 2.0
-out = torch.clamp(out, 0.0, 1.0)
-
-out_img = ToPILImage()(out[0].cpu())
-output_filename = os.path.join(output_dir, f"sr_{base_image_name}")
-out_img.save(output_filename)
-
-print(f'Saved SR result to {output_filename}')
-print(f'Saved Bicubic baseline to {os.path.join(output_dir, f"bicubic_{base_image_name}")}')
+if __name__ == "__main__":
+    main()

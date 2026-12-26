@@ -1,10 +1,29 @@
+# Byte-compiled / cache
 __pycache__/
-*.pyc
-*.pth
-checkpoints/
-epochs/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Virtual environments & IDEs
+.venv/
+venv/
+.idea/
+.vscode/
+.ipynb_checkpoints/
+
+# Training & inference outputs
+checkpoints*/
+epochs*/
 phase1*/
 out_srf_*/
-DIV2K_*/
-.venv/
-.ipynb_checkpoints/
+eval_out/
+
+# Dataset directories & symlinks
+DIV2K_*
+
+# Checkpoints (keep released Phase 1 & Phase 2 generator weights trackable)
+*.pth
+!weights/netG_phase1.pth
+!weights/netG_phase2.pth
+!weights/netD_phase2.pth
+!weights/netG_phase1_legacy.pth

@@ -1,137 +1,159 @@
-<h1 align="center">SRGAN ×4 Super-Resolution in PyTorch</h1> <p align="center"> <img src="eval_set5/baby_compare.png" alt="Low-resolution input, bicubic, ours, original" width="100%"> <br> <em>Left to right: low-resolution input (enlarged), bicubic, <b>ours</b>, original high-resolution image.</em> </p> <p align="center"> <img alt="Python" src="https://img.shields.io/badge/python-3.9%2B-blue"> <img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-2.x-ee4c2c"> <img alt="License" src="https://img.shields.io/github/license/YazanDash/srgan-div2k"> </p>
+<h1 align="center">SRGAN ×4 Single-Image Super-Resolution in PyTorch</h1>
 
-A PyTorch implementation of an SRGAN-style network for **4× single-image super-resolution**, trained on the [DIV2K](https://data.vision.ee.ethz.ch/cvl/DIV2K/) dataset. The generator predicts a residual on top of a bicubic upsample of the input, and training follows the two-phase recipe from the SRGAN paper: pixel-loss pre-training, followed by optional adversarial and perceptual fine-tuning. Results are benchmarked against bicubic interpolation on Set5 and Set14 using Y-channel PSNR and SSIM.
+<p align="center">
+  <img src="eval_set5/baby_compare.png" alt="Low-resolution input, bicubic, ours, original" width="100%">
+  <br>
+  <em>Left to right: low-resolution input (enlarged), bicubic interpolation, <b>ours (Phase 1)</b>, original high-resolution image.</em>
+</p>
 
-This is a learning project: a lightweight model trained on a short schedule on a single Nvidia RTX 4060 GPU. It clearly improves on bicubic, but it is not intended to compete with state-of-the-art models (see [Discussion](#discussion)).
+<p align="center">
+  <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-blue">
+  <img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-2.x-ee4c2c">
+  <img alt="License" src="https://img.shields.io/github/license/YazanDash/srgan-div2k">
+</p>
+
+A PyTorch implementation of an enhanced **4× single-image super-resolution** network trained on the [DIV2K](https://data.vision.ee.ethz.ch/cvl/DIV2K/) dataset. Building on SRGAN with modern super-resolution design principles from **EDSR**, **RCAN**, and **ESRGAN**, the generator uses **BatchNorm-free residual blocks with Squeeze-and-Excitation Channel Attention**, residual scaling (`0.2`), sub-pixel (`PixelShuffle`) upsampling, and a global **bicubic skip connection**.
+
+Training follows a two-phase curriculum on a single consumer laptop GPU (NVIDIA RTX 4060, 8 GB VRAM) in **~30 minutes end-to-end**:
+1. **Phase 1 (Fidelity Pre-training)**: Charbonnier pixel loss + orthonormal 2D FFT frequency loss (`31.23 dB` on Set5; **`31.31 dB`** with ×8 self-ensemble).
+2. **Phase 2 (Perceptual Fine-tuning)**: Pre-activation VGG19 (`conv5_4`) perceptual loss + Relativistic Average GAN (RaGAN) with a spectrally normalized discriminator (`31.18 dB` on Set5).
 
 ## Contents
 
 - [Highlights](#highlights)
 - [Results](#results)
-- [Method](#method)
-- [Project structure](#project-structure)
-- [Getting started](#getting-started)
+- [Architecture & Method](#architecture--method)
+- [Project Structure](#project-structure)
+- [Getting Started](#getting-started)
 - [Usage](#usage)
-- [Discussion](#discussion)
+- [Discussion & Ablation Insights](#discussion--ablation-insights)
 - [References](#references)
 - [License](#license)
 
 ## Highlights
 
-- SRGAN-style generator with residual blocks, sub-pixel (PixelShuffle) upsampling, and a **bicubic skip connection**, so the network only has to learn the missing detail.
-- **Two-phase training**: L1 pre-training (Phase 1), then optional L1 + VGG perceptual + adversarial fine-tuning (Phase 2).
-- **Fast data pipeline**: DIV2K images are decoded once and cached in RAM; random crops and augmentations are done on the cached arrays.
-- **Correct evaluation protocol**: Y-channel PSNR/SSIM with a border crop, and a bicubic baseline computed the same way (`eval.py`).
-- Per-epoch validation reports PSNR, bicubic PSNR, and the **gain over bicubic**, so a model that has not learned anything is immediately visible.
+- **Modernized Generator (~1.26M params)**: 12 BatchNorm-free residual blocks with RCAN-style Squeeze-and-Excitation **Channel Attention**, residual scaling (`0.2`), `PixelShuffle` upsampling, and an unconstrained global bicubic residual branch during backpropagation.
+- **Frequency + Perceptual + Relativistic Adversarial Objective**:
+  - **Phase 1**: Smooth **Charbonnier** pixel loss ($\epsilon = 10^{-3}$) paired with a 2D **Fast Fourier Transform (`rfft2`)** loss (`0.05` weight) to recover high-frequency spectral energy.
+  - **Phase 2**: Pre-activation **VGG19 `conv5_4`** feature loss (`features[:35]`) + **Relativistic Average GAN (RaGAN)** against a spectrally normalized discriminator.
+- **High-Throughput In-RAM Data Pipeline**: Multi-threaded decoding caches DIV2K `uint8` tensors once in RAM (~7.2 GB for train + val), applying zero-I/O spatially aligned crops, full **dihedral $D_4$** symmetries (flips + 90° transposes), and random **RGB channel permutation** (~23 s/epoch with AMP on an RTX 4060).
+- **Standardized Benchmark Evaluation**: Exact 8-bit quantized BT.601 **Y-channel PSNR & SSIM** with a `scale`-pixel border crop (`eval.py` and per-epoch validation in `train.py`), CUDA warmup for accurate latency measurement, and optional **×8 geometric self-ensemble (TTA)**.
+- **Auto-Configured Checkpoints & Test Suite**: `build_generator_from_checkpoint()` automatically inspects state dictionaries (`num_res_blocks`, `use_bn`, `use_ca`), retaining backwards compatibility with legacy checkpoints alongside unit tests (`tests/`).
 
 ## Results
 
-Metrics are computed with `eval.py`. The LR input is produced by bicubic downsampling (PIL) of the HR image, and PSNR/SSIM are measured after cropping a 4-pixel border, on 8-bit rounded outputs. The bicubic baseline is evaluated in exactly the same way.
+All metrics are computed by `eval.py` on the BT.601 **Y channel** (range `[16, 235]`) after 8-bit quantization and a 4-pixel border crop on each side, using PIL bicubic downsampling (`×4`).
 
-### Quantitative: Set5 (×4)
+### Benchmark Summary (×4)
 
-| Image       | Bicubic PSNR / SSIM | Ours PSNR / SSIM  | Gain (dB) |
-| ----------- | ------------------- | ----------------- | --------- |
-| baby        | 31.78 / 0.868       | 33.35 / 0.898     | +1.57     |
-| bird        | 30.18 / 0.881       | 32.38 / 0.920     | +2.20     |
-| butterfly   | 22.10 / 0.752       | 24.07 / 0.831     | +1.97     |
-| head        | 31.61 / 0.772       | 32.45 / 0.799     | +0.84     |
-| woman       | 26.47 / 0.842       | 28.54 / 0.890     | +2.07     |
-| **Average** | **28.43 / 0.823**   | **30.16 / 0.868** | **+1.73** |
+| Benchmark | Bicubic | Legacy Baseline (8-block, BN, L1) | Phase 1 (Charb + FFT) | Phase 2 (RaGAN + VGG) | Phase 1 + ×8 TTA |
+| --------- | ------- | --------------------------------- | --------------------- | --------------------- | ---------------- |
+| **Set5**  | 28.43 / 0.8230 | 30.16 / 0.8675 | **31.23 / 0.8915** | 31.18 / 0.8902 | **31.31 / 0.8928** |
+| **Set14** | 26.09 / 0.7216 | 27.28 / 0.7672 | **28.02 / 0.7846** | 27.99 / 0.7839 | **28.07 / 0.7856** |
 
-| Dataset | Bicubic PSNR / SSIM | Ours PSNR / SSIM | Gain (dB) |
-| ------- | ------------------- | ---------------- | --------- |
-| Set5    | 28.43 / 0.823       | 30.16 / 0.868    | +1.73     |
-| Set14   | 26.09 / 0.722       | 27.28 / 0.767    | +1.19     |
+*Values reported as `PSNR (dB) / SSIM`. Phase 1 achieves **+2.80 dB** over bicubic (**+2.88 dB** with ×8 TTA) and **+1.07 dB** over the initial 8-block BatchNorm baseline on Set5.*
 
-### Qualitative
+### Set5 Per-Image Breakdown (×4)
 
-<p align="center"> <img src="eval_set5/butterfly_compare.png" alt="Butterfly comparison" width="100%"> <em>Left to right: low-resolution input (enlarged), bicubic, ours, original.</em> </p>
+| Image       | Bicubic PSNR / SSIM | Phase 1 PSNR / SSIM | Phase 2 PSNR / SSIM | Phase 1 Gain (dB) |
+| ----------- | ------------------- | ------------------- | ------------------- | ----------------- |
+| `baby`      | 31.78 / 0.8677      | **33.54 / 0.9018**  | 33.45 / 0.8999      | +1.76             |
+| `bird`      | 30.18 / 0.8813      | **33.33 / 0.9345**  | 33.23 / 0.9324      | +3.15             |
+| `butterfly` | 22.10 / 0.7525      | **26.65 / 0.8997**  | 26.63 / 0.8990      | +4.55             |
+| `head`      | 31.61 / 0.7715      | **32.73 / 0.8088**  | 32.68 / 0.8081      | +1.11             |
+| `woman`     | 26.47 / 0.8422      | **29.91 / 0.9130**  | 29.90 / 0.9118      | +3.44             |
+| **Average** | **28.43 / 0.8230**  | **31.23 / 0.8915**  | **31.18 / 0.8902**  | **+2.80**         |
 
-## Method
+Per-image Set14 metrics are tracked in [`eval_set14/results.csv`](eval_set14/results.csv) (Phase 1) and [`eval_set14_phase2/results.csv`](eval_set14_phase2/results.csv) (Phase 2). Mean single-image GPU latency is **~11–18 ms** on an RTX 4060 Laptop GPU.
 
-### Generator
+### Qualitative Comparisons
 
+<p align="center">
+  <img src="eval_set5/butterfly_compare.png" alt="Set5 Butterfly comparison" width="100%">
+  <br>
+  <em>Set5 <code>butterfly</code> (+4.55 dB over bicubic) — Left to right: LR input (nearest), bicubic, <b>ours (Phase 1)</b>, ground-truth HR.</em>
+</p>
+
+<p align="center">
+  <img src="eval_set14/monarch_compare.png" alt="Set14 Monarch comparison" width="100%">
+  <br>
+  <em>Set14 <code>monarch</code> (+3.73 dB over bicubic) — Left to right: LR input (nearest), bicubic, <b>ours (Phase 1)</b>, ground-truth HR.</em>
+</p>
+
+## Architecture & Method
+
+### Generator (`1,256,770` parameters)
+
+```text
+LR image ──► 9×9 Conv + PReLU ──► 12 × [ResidualBlock (No BN + CA, ×0.2)] ──► 3×3 Conv ──┐
+                    │                                                                    │ (feature skip)
+                    └────────────────────────────────────────────────────────────────────┘
+                                                     │
+                                  2 × [3×3 Conv ──► PixelShuffle(2) ──► PReLU]   (×4 total)
+                                                     │
+                                                  9×9 Conv ──► (+) Bicubic ×4 of LR ──► SR image
 ```
-LR image ──► 9×9 Conv + PReLU --> N × Residual block --> Conv + BN ──┐
-                      │                                              │ (long skip)
-                      └──────────────────────────────────────────────┘
-                                         │
-                      2 × [Conv -> PixelShuffle(2) -> PReLU]  (×4 total)
-                                         │
-                                    9×9 Conv --> (+) bicubic upsample of LR --> clamp[-1, 1] --> SR image
-```
 
-- Each residual block is `Conv3×3 → BN → PReLU → Conv3×3 → BN` with an identity skip.
-- The output convolution produces a residual that is added to a bicubic ×4 upsample of the input, so the network starts from bicubic quality and learns the missing high-frequency detail.
-- The number of residual blocks is configurable with `--num_res_blocks`.
+- **Residual Block**: `Conv3×3 → PReLU → Conv3×3 → ChannelAttention(r=16)` scaled by `res_scale = 0.2` before the identity skip connection. Batch Normalization is omitted to preserve contrast/scale fidelity and save ~40% activation memory (Lim et al., 2017).
+- **Unclamped Training Gradients**: Output clamping to `[-1, 1]` is applied only in `.eval()` mode so overshooting edge pixels never suffer zeroed gradients during backpropagation.
+- **Multi-Scale Support**: Supports `×2`, `×3`, `×4`, and `×8` scaling factors, plus legacy `--use_bn` / `--no_ca` flags.
 
-### Discriminator
+### Discriminator (`5,227,393` parameters)
 
-A 9×9 stem convolution followed by seven 3×3 convolutions (four of them with stride 2), each with BatchNorm and LeakyReLU(0.2), then global average pooling and two 1×1 convolutions that output a single logit. It is trained with `BCEWithLogitsLoss`.
+A VGG-style classifier (`9×9` stem + seven `3×3` convolutions with strided downsampling from `64` to `512` channels + global average pooling + `1×1` head) stabilized with **Spectral Normalization** on every convolutional layer and trained with **Relativistic Average GAN (RaGAN)** loss. During the generator update step, discriminator parameters and BatchNorm running-statistic updates are frozen via `freeze_discriminator_for_g`.
 
-### Training
+### Two-Phase Training Recipe
 
-|Phase|Flags|Generator loss|Discriminator|
-|---|---|---|---|
-|1. Pre-training|`--gan_weight 0.0 --vgg_weight 0.0`|L1|not used|
-|2. Fine-tuning (optional)|`--gan_weight 1e-3 --vgg_weight 0.006`|L1 + 0.006 · VGG + 1e-3 · adversarial|BCE on real / fake|
+| Phase | Objective | Crop (HR) | Batch | Epochs | Optimiser & Schedule | Time (RTX 4060) |
+| ----- | --------- | --------- | ----- | ------ | -------------------- | --------------- |
+| **1. Pre-training** | $\mathcal{L}_{\text{Charb}} + 0.05\,\mathcal{L}_{\text{FFT}}$ | `160×160` | 64 | 40 | AdamW (`lr=3e-4`, cosine $\to 10^{-6}$), AMP, grad clip `1.0` | ~16 min |
+| **2. Perceptual GAN** | $\mathcal{L}_{\text{Charb}} + 0.05\,\mathcal{L}_{\text{FFT}} + 0.006\,\mathcal{L}_{\text{VGG}} + 10^{-3}\,\mathcal{L}_{\text{RaGAN}}$ | `128×128` | 16 | 15 | AdamW (`lr=1e-5` on G & D, cosine $\to 10^{-6}$), AMP | ~15 min |
 
-- **Perceptual loss**: L1 distance between VGG19 feature maps (up to `relu5_4`) of the generated and ground-truth images.
-- **Data**: 128×128 HR crops with the matching 32×32 LR crops from the official DIV2K ×4 images, random horizontal flips and 90° rotations, inputs normalised to [-1, 1].
-- **Optimisation**: Adam (generator β = 0.9 / 0.999, discriminator β = 0.5 / 0.999), cosine learning-rate decay on the generator down to 1e-6.
-- **Validation**: after every epoch on 256×256 center crops of the DIV2K validation set, logging Y-channel PSNR, bicubic PSNR, gain over bicubic, and SSIM.
+- **Augmentations**: Full dihedral group $D_4$ (random horizontal flip, vertical flip, 90° transpose) in both phases, plus 50% random **RGB channel permutation** in Phase 1.
+- **Aligned Validation**: Deterministic center crop computed in LR coordinates first (`x_hr = x_lr * scale`) to prevent sub-grid spatial phase shifts on odd-dimensioned images.
 
-Released weights were trained with:
+## Project Structure
 
-| Setting               | Value                 |
-| --------------------- | --------------------- |
-| Residual blocks       | 8                     |
-| Epochs                | 20                    |
-| Batch size            | 128                   |
-| Initial learning rate | 0.0002                |
-| Hardware / time       | RTX 4060, ~50 minutes |
-
-## Project structure
-
-```
+```text
 srgan-div2k/
-├── model.py                 Generator and Discriminator
-├── load.py                  Cached DIV2K training / validation datasets
-├── loss.py                  VGG perceptual loss
-├── train.py                 Training loop with per-epoch validation
-├── eval.py                  Benchmark evaluation (Y-channel PSNR / SSIM vs. bicubic)
-├── test.py                  Single-image inference
-├── gen_val_lr_images.py     Generate ×4 LR validation images from DIV2K HR
-├── weights/                 Pre-trained generator weights
-├── Set5/                    Images used in this README
-├── Set14/
-├── eval_set5/
-├── eval_set14/
-├── requirements.txt
-└── LICENSE
+├── model.py                 Generator (BN-free + Channel Attention), Discriminator (SN), checkpoint auto-loader
+├── load.py                  Threaded in-RAM DIV2K datasets with aligned crops & D4 / RGB augmentations
+├── loss.py                  Charbonnier, orthonormal 2D FFT, and pre-activation VGG19 (conv5_4) losses
+├── train.py                 AMP two-phase training loop, RaGAN updates, Y-channel validation & CSV logging
+├── eval.py                  Benchmark evaluator (Y-channel PSNR / SSIM vs. bicubic, ×8 self-ensemble)
+├── test.py                  Single-image super-resolution (benchmark degradation or direct --no_downsample)
+├── gen_val_lr_images.py     Utility to generate ×N bicubic LR validation images from DIV2K HR
+├── tests/                   Unit & integration test suite (pytest / unittest)
+├── weights/                 Pre-trained Phase 1 & Phase 2 generator weights
+├── Set5/ & Set14/           Standard super-resolution benchmark images
+├── eval_set5*/              Phase 1 & Phase 2 Set5 visual panels and results.csv
+├── eval_set14*/             Phase 1 & Phase 2 Set14 visual panels and results.csv
+├── requirements.txt         Python dependencies (UTF-8)
+└── LICENSE                  MIT License
 ```
 
-## Getting started
+## Getting Started
 
 ```bash
 git clone https://github.com/YazanDash/srgan-div2k.git
 cd srgan-div2k
 
 python -m venv .venv
-# Windows:      .venv\Scripts\activate
-# macOS/Linux:  source .venv/bin/activate
+# Linux / macOS:
+source .venv/bin/activate
+# Windows:
+# .venv\Scripts\activate
 
 pip install -r requirements.txt
 ```
 
-PyTorch builds differ by CUDA version. For GPU training, install `torch` and `torchvision` from [pytorch.org](https://pytorch.org/get-started/locally/) first, then run the command above. The first training run also downloads the pretrained VGG19 weights (about 550 MB).
+> **Note on CUDA**: Install the CUDA-enabled build of `torch` and `torchvision` from [pytorch.org](https://pytorch.org/get-started/locally/) matching your driver if `pip` defaults to a CPU wheel. Phase 2 automatically downloads pretrained `VGG19` weights (~548 MB) on first run.
 
-### Data
+### Dataset Setup (For Training Only)
 
-Download the DIV2K training and validation sets (HR images and ×4 bicubic LR images) from the [official DIV2K page](https://data.vision.ee.ethz.ch/cvl/DIV2K/) and extract them so the folders look like this:
+Pre-trained weights and `Set5` / `Set14` are included out of the box for evaluation and inference. To train from scratch, download the [DIV2K](https://data.vision.ee.ethz.ch/cvl/DIV2K/) HR and `×4` bicubic LR splits and place (or symlink) them under `<data_root>`:
 
-```
+```text
 <data_root>/
 ├── DIV2K_train_HR/DIV2K_train_HR/            *.png
 ├── DIV2K_train_LR_bicubic_X4/X4/             *.png
@@ -139,125 +161,145 @@ Download the DIV2K training and validation sets (HR images and ×4 bicubic LR im
 └── DIV2K_valid_LR_bicubic_X4/X4/             *.png
 ```
 
-If your download has no validation LR images, generate them from the HR validation images:
+If you only downloaded `DIV2K_valid_HR`, generate the validation LR split via:
 
 ```bash
-python gen_val_lr_images.py
+python gen_val_lr_images.py --data_root . --scale_factor 4
 ```
 
-Training loads all images into RAM once, which needs roughly 8 GB of free memory.
+Caching the full DIV2K training and validation splits in RAM uses **~7.2 GB** of system memory (pass `--no_cache` on lower-memory machines).
 
 ## Usage
 
 ```mermaid
 flowchart LR
     A["Install requirements"] --> B["Download DIV2K"]
-    B --> C["Phase 1: L1 pre-training"]
-    C --> D{"GAN fine-tuning?"}
-    D -- "optional" --> E["Phase 2: L1 + VGG + GAN"]
-    C --> F["Evaluate with eval.py"]
+    B --> C["Phase 1: Charbonnier + FFT"]
+    C --> D{"Perceptual fine-tuning?"}
+    D -- "optional" --> E["Phase 2: + Pre-act VGG19 + RaGAN"]
+    C --> F["Evaluate (eval.py / --self_ensemble)"]
     E --> F
-    F --> G["Inference with test.py"]
+    F --> G["Single-Image Inference (test.py)"]
 ```
 
-### 1. Evaluate the pre-trained model
+### 1. Evaluate Pre-trained Models
 
-Put the **high-resolution** benchmark images (for example Set5) in a folder and run:
+Residual block count and architectural flags are inferred automatically from each checkpoint:
 
 ```bash
-python eval.py --data_dir Set5 --checkpoint weights/netG_phase1.pth --num_res_blocks 8 --output_dir eval_set5
+# Phase 1 (highest PSNR / SSIM)
+python eval.py --data_dir Set5  --checkpoint weights/netG_phase1.pth --output_dir eval_set5
+python eval.py --data_dir Set14 --checkpoint weights/netG_phase1.pth --output_dir eval_set14
+
+# Phase 2 (adversarial + perceptual fine-tuned)
+python eval.py --data_dir Set5  --checkpoint weights/netG_phase2.pth --output_dir eval_set5_phase2
+python eval.py --data_dir Set14 --checkpoint weights/netG_phase2.pth --output_dir eval_set14_phase2
+
+# Phase 1 with ×8 geometric self-ensemble (test-time augmentation)
+python eval.py --data_dir Set5  --checkpoint weights/netG_phase1.pth --self_ensemble --no_save_images
 ```
 
-For every image, `eval.py` creates the LR input, runs bicubic and the model, and prints a table of Y-channel PSNR/SSIM. It saves `results.csv` plus `*_sr.png`, `*_bicubic.png`, and `*_compare.png` panels to the output folder.
-
-### 2. Run on a single image
+### 2. Super-Resolve a Single Image
 
 ```bash
-python test.py --image_name path/to/image.png --checkpoint weights/netG_phase1.pth --num_res_blocks 8
+# Benchmark mode: downsamples HR image 4× first and saves LR, Bicubic, SR, and comparison panel
+python test.py --image_name Set5/butterfly.png --checkpoint weights/netG_phase1.pth
+
+# Real-world mode: directly upscales an existing low-resolution image by 4× without downsampling
+python test.py --image_name path/to/low_res.png --checkpoint weights/netG_phase2.pth --no_downsample
 ```
 
-The image is downsampled 4× first and then reconstructed, so you can compare the result with the original. The SR output and the bicubic baseline are written to `out_srf_4/`.
+Outputs (`sr_<name>.png`, `bicubic_<name>.png`, `lr_<name>.png`, and `compare_<name>.png`) are saved to `out_srf_4/` (configurable via `--output_dir`).
 
-### 3. Use the generator in your own code
+### 3. Python API
 
 ```python
 import torch
-from model import Generator
+from model import build_generator_from_checkpoint
 
-G = Generator(scale_factor=4, num_res_blocks=8)
-G.load_state_dict(torch.load("weights/netG_phase1.pth", map_location="cpu"))
-G.eval()
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model = build_generator_from_checkpoint("weights/netG_phase1.pth", scale_factor=4, device=device)
+model.eval()
 
-# x: LR tensor of shape [1, 3, H, W] with values in [-1, 1]
+# x: LR RGB tensor of shape [B, 3, H, W] normalized to [-1, 1]
 with torch.no_grad():
-    sr = G(x)   # [1, 3, 4H, 4W] in [-1, 1]
+    sr = model(x)  # [B, 3, 4H, 4W] clamped to [-1, 1]
 ```
 
-### 4. Train
+### 4. Train from Scratch
 
-**Phase 1** (L1 pre-training):
+**Phase 1 — Pixel & Frequency Pre-training:**
 
 ```bash
-python train.py --data_root /path/to/data --gan_weight 0.0 --vgg_weight 0.0 \
-    --num_res_blocks 8 --epochs 20 --batch_size 128 --lr 2e-4
+python train.py --data_root . \
+    --num_res_blocks 12 --train_crop_size 160 --batch_size 64 --epochs 40 \
+    --lr 3e-4 --fft_weight 0.05 --gan_weight 0.0 --vgg_weight 0.0 --num_workers 0
 ```
 
-**Phase 2** (optional GAN fine-tuning, starting from the Phase 1 generator). Copy your Phase 1 checkpoint somewhere safe first, because both phases write to `checkpoints/`:
+**Phase 2 — Perceptual & RaGAN Fine-tuning:**
 
 ```bash
-python train.py --data_root /path/to/data --gan_weight 1e-3 --vgg_weight 0.006 \
-    --num_res_blocks 8 --epochs 10 --batch_size 16 --lr 1e-5 \
-    --load_checkpoint phase1/netG_phase1.pth
+python train.py --data_root . \
+    --load_checkpoint checkpoints/netG_best.pth --checkpoint_dir checkpoints_phase2 \
+    --num_res_blocks 12 --train_crop_size 128 --batch_size 16 --epochs 15 \
+    --lr 1e-5 --gan_weight 1e-3 --vgg_weight 0.006 --fft_weight 0.05 --num_workers 0
 ```
 
-Each epoch prints validation PSNR, bicubic PSNR, gain, SSIM, and the current learning rate, and saves `checkpoints/netG_epoch_N.pth` and a sample image in `epochs/`.
+Each epoch logs learning rate, generator/discriminator losses, validation Y-channel PSNR, bicubic PSNR, gain, and SSIM both to stdout and `<checkpoint_dir>/train_log.csv`, saves `<checkpoint_dir>/netG_best.pth`, and writes visual previews to `epochs/`. Pass `--export_weights` to also export the best weights directly into `weights/`.
 
-|Argument|Default|Description|
-|---|---|---|
-|`--data_root`|`.`|Folder containing the extracted `DIV2K_*` folders|
-|`--scale_factor`|4|Upscale factor (the provided data layout is for ×4)|
-|`--train_crop_size`|128|HR training crop size|
-|`--val_crop_size`|256|HR validation crop size|
-|`--batch_size`|16|Batch size|
-|`--epochs`|25|Number of epochs|
-|`--lr`|1e-4|Initial learning rate|
-|`--num_workers`|4|DataLoader workers|
-|`--gan_weight`|1e-3|Adversarial loss weight (0 disables the discriminator)|
-|`--vgg_weight`|0.006|Perceptual loss weight (0 disables VGG, which is much faster)|
-|`--num_res_blocks`|8|Residual blocks in the generator|
-|`--load_checkpoint`|none|Generator weights to start from|
+#### `train.py` CLI Reference
 
-### Troubleshooting
+| Argument | Default | Description |
+| -------- | ------- | ----------- |
+| `--data_root` | `.` | Root directory containing `DIV2K_*` folders |
+| `--scale_factor` | `4` | Upscale factor (`2`, `3`, `4`, or `8`) |
+| `--num_res_blocks` | `12` | Number of residual blocks in `Generator` |
+| `--train_crop_size` | `160` | Training HR patch size (must be divisible by `scale_factor`) |
+| `--val_crop_size` | `256` | Validation HR center-crop size |
+| `--batch_size` | `32` | Training mini-batch size |
+| `--epochs` | `40` | Number of training epochs |
+| `--lr` | `3e-4` | Initial learning rate for AdamW |
+| `--fft_weight` | `0.05` | Frequency-domain `rfft2` L1 loss weight (`0.0` disables) |
+| `--gan_weight` | `0.0` | RaGAN adversarial loss weight (`0.0` disables Discriminator) |
+| `--vgg_weight` | `0.0` | Pre-activation VGG19 perceptual loss weight (`0.0` disables) |
+| `--num_workers` | `0` | DataLoader workers (`0` avoids IPC overhead when cached in RAM) |
+| `--no_cache` | `False` | Stream images from disk instead of caching in RAM |
+| `--no_amp` | `False` | Disable CUDA Automatic Mixed Precision |
+| `--use_bn` / `--no_ca` | `False` | Legacy architecture toggles (enable BatchNorm / disable Channel Attention) |
+| `--seed` | `42` | Random seed across Python, NumPy, and PyTorch |
+| `--load_checkpoint` | `""` | Pre-trained Generator `.pth` to initialize from |
+| `--load_d_checkpoint` | `""` | Pre-trained Discriminator `.pth` to initialize from |
+| `--checkpoint_dir` | `checkpoints` | Output directory for per-epoch checkpoints, `netG_best.pth`, and `train_log.csv` |
+| `--export_weights` | `False` | Also export best weights to `weights/netG_phase{1,2}.pth` |
 
-- **Size mismatch or missing keys when loading weights**: `--num_res_blocks` must match the value the checkpoint was trained with.
-- **Out of GPU memory**: lower `--batch_size`, or use `--cpu` with `eval.py` for large images.
-- **PSNR drops in Phase 2**: expected. Adversarial training favors sharp, plausible texture over pixel accuracy, so judge Phase 2 visually.
+### 5. Run Tests
 
-## Discussion
+```bash
+pytest -q
+```
 
-The model improves on bicubic on every Set5 image, by +1.73 dB PSNR on average. For context, published Set5 ×4 results are roughly 30.5 dB for SRCNN and 32.5 dB for EDSR, which were trained for far longer and (for EDSR) with much larger networks. The numbers are not directly comparable, because papers usually downsample with MATLAB's `imresize` while this repository uses PIL bicubic. Still, the result places this model in the range of early CNN-based methods, which is what a short training schedule on a lightweight network should give.
+## Discussion & Ablation Insights
 
-Limitations:
+Starting from an initial 8-block BatchNorm + L1 baseline (`30.16 dB` on Set5, ~50 minutes of I/O-bound training), systematic architectural and data-pipeline upgrades yielded **+1.07 dB** (+1.15 dB with ×8 TTA) while **cutting Phase 1 training time to ~16 minutes**:
 
-- Fine texture (hair, freckles, individual stitches) is smoothed rather than recovered.
-- Short training schedule and a small network compared with published models.
-- BatchNorm in the generator, which later work (EDSR) found to hurt SR quality.
-- Only ×4 and a small benchmark suite (Set5, Set14) are evaluated.
-
-Possible next steps: longer training, a BatchNorm-free generator, more residual blocks, ablations (bicubic skip, depth, loss terms), perceptual metrics such as LPIPS for the GAN model, and evaluation on larger benchmarks.
+1. **Removing BatchNorm + Adding Channel Attention & Residual Scaling**: Eliminating `BatchNorm2d` from the generator prevented patch-level contrast normalization artifacts and freed ~40% VRAM, enabling a deeper 12-block backbone with `160×160` HR patches on an 8 GB GPU.
+2. **Eliminating Training-Time Output Clamping & Validation Misalignment**: Removing `torch.clamp(-1, 1)` during training restored gradient flow on high-contrast edges, while computing validation center crops in LR pixel coordinates eliminated a 2-pixel spatial phase shift on odd-sized validation images.
+3. **Charbonnier + 2D FFT Spectral Supervision**: Pairing smooth Charbonnier loss with orthonormal `rfft2` supervision explicitly penalized high-frequency roll-off (driving Set5 `butterfly` from `24.07 dB` to `26.65 dB`).
+4. **Conservative RaGAN + Pre-Activation VGG19 Fine-Tuning**: Using pre-activation `conv5_4` features and spectral-normalized RaGAN kept the Phase 2 perceptual-distortion PSNR trade-off within `0.05 dB` of Phase 1 (`31.18 dB` vs. `31.23 dB`). Note that published benchmarks often use MATLAB `imresize` bicubic degradation rather than PIL bicubic, so cross-paper comparisons should account for degradation-kernel differences.
 
 ## References
 
-1. C. Ledig et al., _Photo-Realistic Single Image Super-Resolution Using a Generative Adversarial Network_ (SRGAN), CVPR 2017. [arXiv:1609.04802](https://arxiv.org/abs/1609.04802)
-2. B. Lim et al., _Enhanced Deep Residual Networks for Single Image Super-Resolution_ (EDSR), CVPR Workshops 2017. [arXiv:1707.02921](https://arxiv.org/abs/1707.02921)
-3. X. Wang et al., _ESRGAN: Enhanced Super-Resolution Generative Adversarial Networks_, ECCV Workshops 2018. [arXiv:1809.00219](https://arxiv.org/abs/1809.00219)
-4. J. Johnson et al., _Perceptual Losses for Real-Time Style Transfer and Super-Resolution_, ECCV 2016. [arXiv:1603.08155](https://arxiv.org/abs/1603.08155)
-5. E. Agustsson and R. Timofte, _NTIRE 2017 Challenge on Single Image Super-Resolution: Dataset and Study_ (DIV2K), CVPR Workshops 2017. [Dataset page](https://data.vision.ee.ethz.ch/cvl/DIV2K/)
-6. M. Bevilacqua et al., _Low-Complexity Single-Image Super-Resolution Based on Nonnegative Neighbor Embedding_ (Set5), BMVC 2012.
-7. R. Zeyde et al., _On Single Image Scale-Up Using Sparse-Representations_ (Set14), Curves and Surfaces 2010.
+1. C. Ledig et al., *Photo-Realistic Single Image Super-Resolution Using a Generative Adversarial Network* (SRGAN), CVPR 2017. [arXiv:1609.04802](https://arxiv.org/abs/1609.04802)
+2. B. Lim et al., *Enhanced Deep Residual Networks for Single Image Super-Resolution* (EDSR), CVPR Workshops 2017. [arXiv:1707.02921](https://arxiv.org/abs/1707.02921)
+3. Y. Zhang et al., *Image Super-Resolution Using Very Deep Residual Channel Attention Networks* (RCAN), ECCV 2018. [arXiv:1807.02758](https://arxiv.org/abs/1807.02758)
+4. X. Wang et al., *ESRGAN: Enhanced Super-Resolution Generative Adversarial Networks*, ECCV Workshops 2018. [arXiv:1809.00219](https://arxiv.org/abs/1809.00219)
+5. S.-J. Cho et al., *Rethinking Coarse-to-Fine Approach in Single Image Deblurring* (Multi-scale FFT frequency loss), ICCV 2021. [arXiv:2108.05054](https://arxiv.org/abs/2108.05054)
+6. E. Agustsson and R. Timofte, *NTIRE 2017 Challenge on Single Image Super-Resolution: Dataset and Study* (DIV2K), CVPR Workshops 2017. [Dataset page](https://data.vision.ee.ethz.ch/cvl/DIV2K/)
+7. M. Bevilacqua et al., *Low-Complexity Single-Image Super-Resolution Based on Nonnegative Neighbor Embedding* (Set5), BMVC 2012.
+8. R. Zeyde et al., *On Single Image Scale-Up Using Sparse-Representations* (Set14), Curves and Surfaces 2010.
 
 ## License
 
-Released under the license in the LICENSE file.
+Released under the [MIT License](LICENSE).
 
 Author: [YazanDash](https://github.com/YazanDash)
